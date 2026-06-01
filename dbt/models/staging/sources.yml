@@ -1,0 +1,14 @@
+version: 2
+
+sources:
+  - name: nba_raw
+    database: nba-pipeline-49722
+    schema: nba_raw
+    description: "Raw tables loaded from GCS by ingestion scripts"
+    tables:
+      - name: player_stats
+        description: "LeagueDashPlayerStats — all players, per-game stats including 3PT metrics"
+      - name: drive_stats
+        description: "PlayerDashPtDrive — season-level drive tracking per player"
+      - name: lineups
+        description: "LeagueDashLineups — all 5-man lineup combinations with efficiency stats"

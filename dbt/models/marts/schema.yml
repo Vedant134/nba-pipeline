@@ -1,0 +1,202 @@
+version: 2
+
+models:
+  - name: mart_big_classifications
+    description: >
+      Classifies every center/power forward as either 'shooting_big' or 'non_shooting_big'
+      based on three-point attempt volume. Position is proxied by dreb_per_game >= 4.0
+      (defensive rebounding identifies bigs since the NBA API does not return position data).
+      Shooting big threshold: >= 2.0 three-point attempts per game. Non-shooting bigs park
+      near the basket, congest drive lanes, and are the central variable in the lineup
+      efficiency analysis. Includes a spacing_score (3PA/game normalized to 0-1, capped at 5.0)
+      that quantifies how much floor space a big provides.
+    columns:
+      - name: player_id
+        description: "NBA player ID. Primary key — one row per big man."
+        data_tests:
+          - not_null
+          - unique
+      - name: player_name
+        description: "Full player name."
+      - name: team_id
+        description: "NBA team ID."
+      - name: team_abbreviation
+        description: "Three-letter team abbreviation."
+      - name: games_played
+        description: "Games played, filtered to >= 10 in staging."
+      - name: min_per_game
+        description: "Minutes per game, filtered to >= 15 to exclude end-of-bench players."
+      - name: pts_per_game
+        description: "Points per game."
+      - name: three_pa_per_game
+        description: "Three-point attempts per game. The primary classification input — >= 2.0 = shooting_big."
+      - name: three_pm_per_game
+        description: "Three-point makes per game."
+      - name: three_p_pct
+        description: "Three-point shooting percentage."
+      - name: dreb_per_game
+        description: "Defensive rebounds per game. Used as the positional proxy — only players with >= 4.0 DREB/game are included."
+      - name: big_type
+        description: "Classification result: 'shooting_big' (>= 2.0 3PA/game) or 'non_shooting_big' (< 2.0 3PA/game)."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['shooting_big', 'non_shooting_big']
+      - name: spacing_score
+        description: "Floor-spacing score computed as least(three_pa_per_game / 5.0, 1.0). Ranges 0-1, with 1.0 being the maximum spacer. Used as a secondary ranking metric within big_type."
+        data_tests:
+          - not_null
+
+  - name: mart_star_pgs
+    description: >
+      Identifies star point guards defined as players with >= 6 drives per game.
+      Joins stg_player_stats with stg_drive_stats to produce a single row per PG
+      containing both seasonal shooting stats and drive-specific efficiency metrics.
+      This is the PG reference table used in mart_pg_lineup_efficiency — every PG
+      who appears in the final analysis starts here.
+    columns:
+      - name: player_id
+        description: "NBA player ID. Primary key — one row per star PG."
+        data_tests:
+          - not_null
+          - unique
+      - name: player_name
+        description: "Full player name."
+      - name: team_id
+        description: "NBA team ID."
+      - name: team_abbreviation
+        description: "Three-letter team abbreviation."
+      - name: games_played
+        description: "Games played (from drive stats)."
+      - name: min_per_game
+        description: "Minutes per game (from player stats)."
+      - name: drives_per_game
+        description: "Drive attempts per game. Filter threshold >= 6 defines star PG status."
+        data_tests:
+          - not_null
+      - name: drive_fga_per_game
+        description: "Field goal attempts generated from drives per game."
+      - name: drive_fg_pct
+        description: "Field goal percentage on drive attempts. Primary efficiency metric for PG quality."
+        data_tests:
+          - not_null
+      - name: drive_pts_per_game
+        description: "Points scored on drive possessions per game."
+      - name: drive_ast_per_game
+        description: "Assists generated from drive actions per game."
+      - name: drive_ast_rate
+        description: "Drive assists per drive attempt — measures pass-first tendency and court vision."
+      - name: drive_tov_per_game
+        description: "Turnovers on drive possessions per game."
+      - name: drive_tov_rate
+        description: "Drive turnovers per drive attempt — risk metric."
+      - name: pts_per_drive_attempt
+        description: "Points per drive field goal attempt — composite scoring efficiency."
+
+  - name: mart_lineup_big_tags
+    description: >
+      Tags each 5-man lineup from stg_lineups with the big_type of any center/PF
+      in that lineup. For each of the five player slots (player_id_1 through player_id_5),
+      looks up that player in mart_big_classifications. If a matching big is found, the lineup
+      inherits that big's big_type, player name, and spacing score. Lineups with no
+      classified big get a null big_type. The has_non_shooting_big boolean is the primary
+      filter used in mart_pg_lineup_efficiency for big-type comparison.
+    columns:
+      - name: lineup_id
+        description: "Lineup primary key — the raw group_id dash-separated string from the NBA API."
+        data_tests:
+          - not_null
+          - unique
+      - name: lineup_names
+        description: "Human-readable comma-separated player names for the lineup."
+      - name: team_id
+        description: "NBA team ID."
+      - name: team_abbreviation
+        description: "Three-letter team abbreviation."
+      - name: total_minutes
+        description: "Total minutes this lineup has played together. Used as the ranking metric for best-lineup selection (top lineup by minutes per team per big_type)."
+      - name: win_pct
+        description: "Win percentage for this lineup. Propagated to lineup_win_pct in mart_pg_lineup_efficiency."
+      - name: big_type
+        description: "The big_type ('shooting_big' or 'non_shooting_big') of the classified big in this lineup. Null if no big is present."
+      - name: big_player_name
+        description: "Name of the big man identified in this lineup."
+      - name: big_spacing_score
+        description: "spacing_score of the identified big — how much floor space they provide."
+      - name: has_non_shooting_big
+        description: "Boolean: true if big_type = 'non_shooting_big'. Used as a direct filter flag in downstream analysis."
+        data_tests:
+          - not_null
+
+  - name: mart_pg_lineup_efficiency
+    description: >
+      THE KEY TABLE. The core analytical output of the pipeline. Answers the question:
+      do star point guards drive more efficiently when their team uses a shooting big
+      vs. a non-shooting big?
+
+      Design: for each star PG, finds their team's best lineup of EACH big type
+      (shooting_big and non_shooting_big), selected by most minutes played. This produces
+      up to 2 rows per PG — one row per big_type — enabling direct side-by-side comparison.
+      An INNER JOIN ensures only PGs whose teams have qualifying lineups of both types appear
+      in the final output (166 rows, 71 PGs with both big types represented).
+
+      The key comparison metric is lineup_win_pct: compare the win_pct of a PG's team
+      lineup when paired with a shooting_big vs. a non_shooting_big. A higher win_pct in
+      the shooting_big row indicates the PG performs better with floor spacing.
+    columns:
+      - name: player_id
+        description: "NBA player ID. Not unique — each PG appears once per big_type (up to 2 rows)."
+        data_tests:
+          - not_null
+      - name: player_name
+        description: "Full player name."
+      - name: team_id
+        description: "NBA team ID."
+      - name: team_abbreviation
+        description: "Three-letter team abbreviation."
+      - name: games_played
+        description: "Games played by this PG."
+      - name: min_per_game
+        description: "PG minutes per game."
+      - name: drives_per_game
+        description: "PG drive attempts per game (>= 6 to qualify as star PG)."
+      - name: drive_fga_per_game
+        description: "PG drive field goal attempts per game."
+      - name: drive_fg_pct
+        description: "PG drive field goal percentage — the primary individual efficiency metric."
+        data_tests:
+          - not_null
+      - name: drive_pts_per_game
+        description: "PG points scored on drives per game."
+      - name: drive_ast_per_game
+        description: "PG drive assists per game."
+      - name: drive_ast_rate
+        description: "PG drive assists per drive attempt."
+      - name: drive_tov_per_game
+        description: "PG drive turnovers per game."
+      - name: drive_tov_rate
+        description: "PG drive turnovers per drive attempt."
+      - name: pts_per_drive_attempt
+        description: "PG points per drive field goal attempt."
+      - name: big_type
+        description: "The big_type for this row: 'shooting_big' or 'non_shooting_big'. Paired with lineup_win_pct to enable comparison across rows for the same PG."
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['shooting_big', 'non_shooting_big']
+      - name: big_player_name
+        description: "Name of the big man in the representative lineup for this big_type."
+      - name: big_spacing_score
+        description: "Spacing score of the big in this lineup row."
+      - name: has_non_shooting_big
+        description: "Boolean flag — true when big_type = 'non_shooting_big'."
+      - name: primary_lineup
+        description: "The lineup_names string for the team's best lineup (by minutes) of this big_type."
+      - name: lineup_win_pct
+        description: >
+          THE KEY METRIC. Win percentage for the team's best lineup of this big_type.
+          Compare this value across the two rows for the same PG to determine whether
+          lineups with shooting_bigs or non_shooting_bigs win more often.
+          Sourced from stg_lineups.win_pct via mart_lineup_big_tags.
+        data_tests:
+          - not_null

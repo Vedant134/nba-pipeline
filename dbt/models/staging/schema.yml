@@ -1,0 +1,142 @@
+version: 2
+
+sources:
+  - name: nba_raw
+    description: "Raw NBA stats tables loaded from the NBA API into BigQuery by the ingestion layer."
+    tables:
+      - name: player_stats
+        description: "Per-player season averages from LeagueDashPlayerStats. One row per player. Does not include position — big classification uses dreb_per_game as a proxy."
+      - name: drive_stats
+        description: "Per-player drive tracking stats from LeagueDashPtStats (pt_measure_type=Drives). One row per player with >= 10 games played."
+      - name: lineups
+        description: "5-man lineup combinations from LeagueDashLineups. group_id encodes the five player IDs as a dash-separated string."
+
+models:
+  - name: stg_player_stats
+    description: >
+      Cleans and standardizes raw player season averages from nba_raw.player_stats.
+      Renames raw API columns to readable names, casts all numeric fields to appropriate types,
+      and filters out players with fewer than 10 games played or null names.
+      Position is NOT available from this API endpoint — downstream big classification
+      uses dreb_per_game >= 4.0 as a positional proxy (high defensive rebounding = center/PF).
+    columns:
+      - name: player_id
+        description: "NBA player ID, cast to string. Primary key — one row per player."
+        data_tests:
+          - not_null
+          - unique
+      - name: player_name
+        description: "Full player name as returned by the NBA API."
+      - name: team_id
+        description: "NBA team ID for the player's current team."
+      - name: team_abbreviation
+        description: "Three-letter team abbreviation (e.g. GSW, LAL)."
+      - name: games_played
+        description: "Number of regular-season games the player appeared in. Filtered to >= 10."
+      - name: pts_per_game
+        description: "Points scored per game."
+      - name: fga_per_game
+        description: "Field goal attempts per game."
+      - name: fg_pct
+        description: "Overall field goal percentage."
+      - name: three_pa_per_game
+        description: "Three-point attempts per game. Key input to big classification threshold (>= 2.0 = shooting big)."
+      - name: three_pm_per_game
+        description: "Three-point makes per game."
+      - name: three_p_pct
+        description: "Three-point shooting percentage. Calculated inline as 3PM/3PA (returns 0 when 3PA = 0)."
+      - name: dreb_per_game
+        description: "Defensive rebounds per game. Used as a positional proxy — players with >= 4.0 DREB/game are classified as bigs (centers/PFs)."
+      - name: reb_per_game
+        description: "Total rebounds per game."
+      - name: min_per_game
+        description: "Minutes played per game."
+
+  - name: stg_drive_stats
+    description: >
+      Cleans season-level drive tracking statistics from nba_raw.drive_stats.
+      Source is LeagueDashPtStats with pt_measure_type=Drives. One row per player.
+      Adds computed efficiency metrics (drive_ast_rate, drive_tov_rate, pts_per_drive_attempt)
+      not present in the raw API response. Filtered to players with >= 10 games and at least
+      one recorded drive attempt.
+    columns:
+      - name: player_id
+        description: "NBA player ID, cast to string. Primary key — one row per player."
+        data_tests:
+          - not_null
+          - unique
+      - name: player_name
+        description: "Full player name."
+      - name: team_id
+        description: "NBA team ID."
+      - name: team_abbreviation
+        description: "Three-letter team abbreviation."
+      - name: games_played
+        description: "Games appeared in. Filtered to >= 10."
+      - name: drives_per_game
+        description: "Total drive attempts per game. Threshold >= 6 defines a star PG in mart_star_pgs."
+      - name: drive_fga_per_game
+        description: "Field goal attempts generated directly from drive actions per game."
+      - name: drive_fg_pct
+        description: "Field goal percentage on drive attempts. Core PG efficiency metric."
+      - name: drive_pts_per_game
+        description: "Points scored on drive possessions per game."
+      - name: drive_ast_per_game
+        description: "Assists generated from drive actions per game (kick-outs, drop-offs)."
+      - name: drive_ast_rate
+        description: "Computed: drive_ast_per_game / drives_per_game. Measures playmaking yield per drive attempt."
+      - name: drive_tov_per_game
+        description: "Turnovers committed on drive possessions per game."
+      - name: drive_tov_rate
+        description: "Computed: drive_tov_per_game / drives_per_game. Risk metric — higher = more turnovers per drive."
+      - name: pts_per_drive_attempt
+        description: "Computed: drive_pts_per_game / drive_fga_per_game. Composite efficiency — points extracted per shot taken on drives."
+
+  - name: stg_lineups
+    description: >
+      Cleans 5-man lineup combinations from nba_raw.lineups (LeagueDashLineups).
+      One row per unique lineup. Parses the five individual player IDs out of group_id,
+      which the NBA API returns as a dash-separated string
+      (e.g. '1628983 - 203500 - 1629029 - 203999 - 203954').
+      These parsed player_id_1..5 columns are used downstream to tag lineups
+      with big-type information in mart_lineup_big_tags.
+    columns:
+      - name: lineup_id
+        description: "Raw group_id from the NBA API — the dash-separated string of five player IDs. Primary key for this lineup."
+        data_tests:
+          - not_null
+          - unique
+      - name: lineup_names
+        description: "Comma-separated player names for the lineup (group_name from the API). Used for display/debugging."
+      - name: team_id
+        description: "NBA team ID this lineup belongs to."
+      - name: team_abbreviation
+        description: "Three-letter team abbreviation."
+      - name: player_id_1
+        description: "First player ID parsed from group_id (split on ' - ', index 1)."
+      - name: player_id_2
+        description: "Second player ID parsed from group_id."
+      - name: player_id_3
+        description: "Third player ID parsed from group_id."
+      - name: player_id_4
+        description: "Fourth player ID parsed from group_id."
+      - name: player_id_5
+        description: "Fifth player ID parsed from group_id."
+      - name: total_minutes
+        description: "Total minutes this 5-man lineup has played together. Used to rank and filter lineups (>= 20 min threshold in marts)."
+      - name: games_played
+        description: "Number of games this lineup appeared in."
+      - name: plus_minus
+        description: "Net point differential while this lineup was on the floor."
+      - name: win_pct
+        description: "Win percentage for games this lineup appeared in. This is the key outcome metric propagated to mart_pg_lineup_efficiency as lineup_win_pct."
+      - name: wins
+        description: "Games won while this lineup was on the floor."
+      - name: losses
+        description: "Games lost while this lineup was on the floor."
+      - name: pts
+        description: "Points scored per game by this lineup."
+      - name: fg_pct
+        description: "Field goal percentage for this lineup."
+      - name: fg3_pct
+        description: "Three-point field goal percentage for this lineup."

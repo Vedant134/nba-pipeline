@@ -1,0 +1,78 @@
+---
+# docker-compose-airflow.yml
+# Local Airflow environment for developing and testing the NBA pipeline DAG.
+#
+# Quick start:
+#   docker compose -f docker-compose-airflow.yml up airflow-init
+#   docker compose -f docker-compose-airflow.yml up
+#   open http://localhost:8080  (admin / admin)
+#
+# To stop:
+#   docker compose -f docker-compose-airflow.yml down
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.9.1
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/airflow.db
+    AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+    AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+    AIRFLOW__WEBSERVER__SECRET_KEY: "nba-pipeline-local-dev"
+    # Pass through GCP / pipeline env vars from your host .env
+    GOOGLE_APPLICATION_CREDENTIALS: /opt/airflow/nba-pipeline/service-account.json
+    GCS_BUCKET_NAME: ${GCS_BUCKET_NAME:-nba-pipeline-bucket}
+    GCP_PROJECT_ID: ${GCP_PROJECT_ID:-my-gcp-project}
+    BQ_DATASET_RAW: ${BQ_DATASET_RAW:-nba_raw}
+    BQ_DATASET_MARTS: ${BQ_DATASET_MARTS:-nba_marts}
+  volumes:
+    # DAG files
+    - ./dags:/opt/airflow/dags
+    # Full project mount — run_pipeline.py, dbt/, ingestion/, dashboard.py, .env
+    - .:/opt/airflow/nba-pipeline
+    # Airflow logs
+    - ./logs:/opt/airflow/logs
+  depends_on: []
+
+services:
+
+  # ── Init: create DB schema and default admin user ─────────────────────────
+  airflow-init:
+    <<: *airflow-common
+    container_name: nba_airflow_init
+    command: >
+      bash -c "
+        airflow db init &&
+        airflow users create
+          --username admin
+          --password admin
+          --firstname Admin
+          --lastname User
+          --role Admin
+          --email admin@example.com
+      "
+    restart: "no"
+
+  # ── Webserver ─────────────────────────────────────────────────────────────
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: nba_airflow_webserver
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+    depends_on:
+      - airflow-init
+
+  # ── Scheduler ─────────────────────────────────────────────────────────────
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: nba_airflow_scheduler
+    command: scheduler
+    restart: unless-stopped
+    depends_on:
+      - airflow-init

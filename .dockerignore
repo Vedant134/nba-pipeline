@@ -1,0 +1,12 @@
+venv/
+.env
+gcp-key.json
+__pycache__/
+*.pyc
+*.pyo
+dbt/target/
+dbt/logs/
+logs/
+*.html
+.git/
+.gitignore
